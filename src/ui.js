@@ -416,7 +416,13 @@ const agoShort = (t) => {
   return new Date(t).toLocaleDateString(LOCALE, { day: '2-digit', month: '2-digit' });
 };
 
-export function scan({ title = 'Scanner' } = {}) {
+let scanOpen = false;     // nur EIN Scanner gleichzeitig (Doppeltipp öffnet sonst zwei Kamera-Streams auf #sc-reader)
+export function scan(opts) {
+  if (scanOpen) return Promise.resolve(null);
+  scanOpen = true;
+  return openScanner(opts).finally(() => { scanOpen = false; });
+}
+function openScanner({ title = 'Scanner' } = {}) {
   return new Promise((resolve) => {
     let mode = 'auto';
     try { mode = localStorage.getItem('wl-scan-mode') || 'auto'; } catch {}
@@ -460,6 +466,8 @@ export function scan({ title = 'Scanner' } = {}) {
     const input = $('.sc-manual input');
     let qr = null; let lib = null; let running = false; let starting = null; let finished = false;
     let lastBox = null; let torchOn = false; let nfcAbort = null;
+    let camGen = 0;            // jeder Start/Stopp zählt hoch → veraltete Starts brechen ab (nie zwei Kamera-Streams)
+    let hitTimer = 0; let pausedByHide = false;
     const found = [];
 
     const showMsg = (t) => { msg.textContent = t; msg.hidden = !t; };
@@ -469,18 +477,51 @@ export function scan({ title = 'Scanner' } = {}) {
       frame.style.height = `${lastBox.height}px`;
       frame.hidden = false;
     };
-    const stopCam = async () => {
-      if (starting) { try { await starting; } catch {} }
-      if (qr && running) { try { await qr.stop(); } catch {} }
-      running = false;
-      try { qr?.clear(); } catch {}
-      qr = null; frame.hidden = true; torchBtn.hidden = true; zoomWrap.hidden = true; torchOn = false;
+    // Sicherheitsnetz: alle Kamera-Spuren im Scanner hart beenden und das Video leeren
+    // (falls die Library beim Stoppen/Fehler etwas offen lässt – sonst bleibt die Kamera-LED an)
+    const killStreams = () => {
+      el.querySelectorAll('video').forEach((v) => {
+        try { v.pause(); } catch {}
+        try { v.srcObject?.getTracks?.().forEach((t) => t.stop()); } catch {}
+        try { v.srcObject = null; v.removeAttribute('src'); } catch {}
+      });
     };
+    const stopCam = async () => {
+      camGen++;
+      if (starting) { try { await starting; } catch {} }
+      const q = qr; qr = null;
+      if (q && running) { try { await q.stop(); } catch {} }
+      running = false;
+      killStreams();
+      try { q?.clear(); } catch {}
+      frame.hidden = true; torchBtn.hidden = true; zoomWrap.hidden = true; torchOn = false;
+      torchBtn.onclick = null;
+    };
+    // App im Hintergrund / Tab gewechselt: Kamera sofort aus, beim Zurückkommen wieder an
+    const camModes = ['auto', 'area', 'multi'];
+    const onVis = () => {
+      if (finished) return;
+      if (document.visibilityState === 'hidden') {
+        if (camModes.includes(mode)) { pausedByHide = true; stopCam(); }
+      } else if (pausedByHide) {
+        pausedByHide = false;
+        if (camModes.includes(mode)) stopCam().then(() => { if (!finished && document.visibilityState === 'visible') startCam(); });
+      }
+    };
+    const onHide = () => { if (!finished && camModes.includes(mode)) { pausedByHide = true; stopCam(); } };
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('pagehide', onHide);
     const finish = async (v) => {
       if (finished) return; finished = true;
+      clearTimeout(hitTimer);
+      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('pagehide', onHide);
       if (v) rememberScan(String(v).trim(), title);
-      try { nfcAbort?.abort(); } catch {}
-      await stopCam(); close(); resolve(v);
+      try { nfcAbort?.abort(); } catch {} nfcAbort = null;
+      await stopCam();
+      el.querySelector('#sc-reader')?.removeAttribute('id');   // Fenster blendet noch aus – ein neu geöffneter Scanner darf nicht dieses Element erwischen
+      close(); resolve(v);
     };
     const renderChips = () => {
       $('.sc-chips').innerHTML = found.length
@@ -497,22 +538,26 @@ export function scan({ title = 'Scanner' } = {}) {
         return;
       }
       // Treffer: Rahmen blitzt grün auf, zieht sich zusammen, Haken erscheint – dann erst schließen
+      if (hitTimer) return;                     // weitere Treffer während der Animation ignorieren
       haptic('success'); frame.classList.add('hit', 'got');
-      setTimeout(() => finish(text), reduced() ? 150 : 560);
+      hitTimer = setTimeout(() => finish(text), reduced() ? 150 : 560);
     };
 
     const startCam = () => {
+      const gen = ++camGen;
+      const stale = () => finished || gen !== camGen;
+      let me = null;
       starting = (async () => {
         lib ??= await import('html5-qrcode');
-        if (finished) return;
+        if (stale()) return;
         const { Html5Qrcode, Html5QrcodeSupportedFormats: F } = lib;
         const m = mode;
-        qr = new Html5Qrcode('sc-reader', {
+        qr = me = new Html5Qrcode('sc-reader', {
           verbose: false,
           useBarCodeDetectorIfSupported: true,
           formatsToSupport: [F.QR_CODE, F.CODE_128, F.CODE_39, F.CODE_93, F.EAN_13, F.EAN_8, F.UPC_A, F.UPC_E, F.ITF, F.DATA_MATRIX, F.CODABAR],
         });
-        await qr.start(
+        await me.start(
           { facingMode: 'environment' },
           {
             fps: 15,
@@ -524,10 +569,12 @@ export function scan({ title = 'Scanner' } = {}) {
           () => {},
         );
         running = true;
+        // Während des Starts geschlossen/gewechselt? Dann diesen Stream gleich wieder beenden
+        if (stale()) { if (qr === me) qr = null; running = false; try { await me.stop(); } catch {} killStreams(); try { me.clear(); } catch {} return; }
         placeFrame();
         // Taschenlampe & Zoom nur anzeigen, wenn die Kamera es kann
         try {
-          const caps = qr.getRunningTrackCameraCapabilities();
+          const caps = me.getRunningTrackCameraCapabilities();
           const torch = caps.torchFeature();
           if (torch.isSupported()) {
             torchBtn.hidden = false;
@@ -546,9 +593,15 @@ export function scan({ title = 'Scanner' } = {}) {
           }
         } catch { /* Funktionen nicht verfügbar */ }
       })();
-      return starting.then(() => { starting = null; showMsg(''); }).catch(() => {
-        starting = null; running = false;
-        showMsg('Kamera nicht verfügbar. Bitte Kamera-Zugriff erlauben (Einstellungen › Safari › Kamera) oder den Code unten eintippen.');
+      const mine = starting;
+      return starting.then(() => { if (starting === mine) starting = null; if (!stale()) showMsg(''); }).catch(() => {
+        if (starting === mine) starting = null;
+        running = false;
+        // Fehler beim Start: halb geöffnete Kamera sicher freigeben
+        if (qr === me) qr = null;
+        try { me?.clear(); } catch {}
+        killStreams();
+        if (!stale()) showMsg('Kamera nicht verfügbar. Bitte Kamera-Zugriff erlauben (Einstellungen › Safari › Kamera) oder den Code unten eintippen.');
       });
     };
 
@@ -580,8 +633,9 @@ export function scan({ title = 'Scanner' } = {}) {
       hint.textContent = SCAN_HINTS[m] || '';
       multiBox.hidden = m !== 'multi';
       try { nfcAbort?.abort(); } catch {} nfcAbort = null;
+      const gen = camGen + 1;
       await stopCam();
-      if (finished) return;
+      if (finished || gen !== camGen) return;   // inzwischen erneut umgeschaltet → nur der letzte Wechsel startet die Kamera
       if (m === 'input') { showMsg(''); setTimeout(() => input.focus(), 50); return; }
       if (m === 'nfc') { showMsg('NFC-Tag an das Gerät halten …'); startNfc(); return; }
       startCam();
@@ -621,7 +675,7 @@ export function scan({ title = 'Scanner' } = {}) {
       p.querySelectorAll('[data-i]').forEach((b) => (b.onclick = () => { haptic('success'); finish(list[+b.dataset.i].code); }));
     };
     $('.sc-manual').onsubmit = (e) => { e.preventDefault(); const v = input.value.trim(); if (v) finish(v); };
-    const onKey = (e) => { if (e.key === 'Escape' && !document.querySelector('.alert-layer')) { document.removeEventListener('keydown', onKey); finish(null); } };
+    function onKey(e) { if (e.key === 'Escape' && !document.querySelector('.alert-layer')) finish(null); }
     document.addEventListener('keydown', onKey);
 
     setMode(mode, true);

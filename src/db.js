@@ -1010,7 +1010,20 @@ function withOffline(key, fn, fallback) {
 // ---------- Offline buchen: Warteschlange auf dem Gerät, wird bei Netz nachgeschickt ----------
 const QUEUE_KEY = 'ss-offline-queue';
 export function offlineQueue() { try { return JSON.parse(localStorage.getItem(QUEUE_KEY) || '[]'); } catch { return []; } }
-function saveQueue(q) { try { localStorage.setItem(QUEUE_KEY, JSON.stringify(q)); } catch { /* voll */ } window.dispatchEvent(new CustomEvent('ss-queue', { detail: { count: q.length } })); }
+/** Warteschlange speichern. Liefert false, wenn der Gerätespeicher voll ist (dann ist NICHTS gespeichert). */
+function saveQueue(q) {
+  let ok = true;
+  try { localStorage.setItem(QUEUE_KEY, JSON.stringify(q)); }
+  catch {
+    // Speicher voll: zuerst die (jederzeit neu ladbaren) Offline-Kopien einzelner Teile/Verläufe opfern, dann noch einmal versuchen
+    try {
+      Object.keys(localStorage).filter((k) => k.startsWith(OFF) && k !== OFF + 'materials' && k !== OFF + 'locations').forEach((k) => localStorage.removeItem(k));
+      localStorage.setItem(QUEUE_KEY, JSON.stringify(q));
+    } catch { ok = false; }
+  }
+  window.dispatchEvent(new CustomEvent('ss-queue', { detail: { count: offlineQueue().length } }));
+  return ok;
+}
 export const lastBook = { queued: false };
 /** Buchung offline merken und den Bestand in der lokalen Kopie gleich mitrechnen. Liefert den neuen Gesamtbestand. */
 function queueBooking(a) {
@@ -1027,12 +1040,13 @@ function queueBooking(a) {
   else if (a.type === 'out') from.qty -= a.qty;
   else { from.qty -= a.qty; slot(a.to_location_id).qty += a.qty; }
   m.total = m.locations.reduce((s, x) => s + (+x.qty || 0), 0);
-  try { localStorage.setItem(OFF + 'materials', JSON.stringify({ t: c.t, data: mats })); localStorage.removeItem(OFF + `mat:${m.id}`); } catch { /* egal */ }
   const when = new Date().toLocaleString(LOCALE, { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
   const q = offlineQueue();
   q.push({ id: `q${Date.now()}${Math.random().toString(36).slice(2, 6)}`, at: Date.now(), name: m.name, number: m.number, status: 'wait',
     args: { ...a, note: [a.note, `offline erfasst ${when}`].filter(Boolean).join(' · ').slice(0, 200) } });
-  saveQueue(q);
+  // Erst die Buchung sicher ablegen, dann den Bestand in der Kopie mitrechnen – sonst stimmt die Anzeige, aber die Buchung fehlt
+  if (!saveQueue(q)) throw new Error('Gerätespeicher voll – die Buchung konnte offline nicht gespeichert werden. Bitte mit Internet buchen.');
+  try { localStorage.setItem(OFF + 'materials', JSON.stringify({ t: c.t, data: mats })); localStorage.removeItem(OFF + `mat:${m.id}`); } catch { /* egal */ }
   lastBook.queued = true; setTimeout(() => { lastBook.queued = false; }, 0);
   return m.total;
 }
