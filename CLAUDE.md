@@ -37,3 +37,9 @@ Diese Datei gilt für **jeden** Claude, der an SpareSync arbeitet: Claude-Chat (
 - `npm install`, dann `npm run dev`. Ohne `.env` läuft die App im **Demo-Modus** mit Beispieldaten im Browser.
 - Build-Check: `npx vite build --outDir <Scratchpad>` (nicht ins Repo bauen).
 - Der Kamera-Scanner braucht HTTPS oder localhost.
+
+## Speicher- & Performance-Regeln (bei jedem neuen Feature einhalten)
+- **PDFs & Bilder:** Jede neu erzeugte `pdf.js`-Instanz mit `.destroy()` beenden, laufende Render-Tasks abbrechen, temporäre `<canvas>`-Elemente nach Nutzung auf `width = 0; height = 0` setzen und alle `URL.createObjectURL(...)` sofort nach Gebrauch mit `URL.revokeObjectURL(...)` freigeeben.
+- **Kamera, Mikrofon & Timer:** Streams (`track.stop()`), `requestAnimationFrame` und `setInterval` beim Schließen eines Modals oder beim Wechsel in den Hintergrund (`visibilitychange`) sofort stoppen.
+- **Event-Listener:** Keine doppelten `window`- oder `document`-Listener beim erneuten Öffnen von Ansichten registrieren; Listener beim Schließen sauber entfernen.
+- **Animationen:** Übergänge und Modals ausschließlich mit GPU-freundlichen Properties (`transform`, `opacity`) animieren (kein `top`, `left`, `height`, `width` oder `transition: all`) und keinen `backdrop-filter: blur()` auf bewegten Flächen einsetzen.
