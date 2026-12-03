@@ -313,6 +313,7 @@ export default {
   "Gastmodus beenden": "Exit guest mode",
   "Gastmodus beenden?": "Exit guest mode?",
   "Gastmodus · Testdaten nur auf diesem Gerät": "Guest mode · Test data on this device only",
+  "Gerätespeicher voll – die Buchung konnte offline nicht gespeichert werden. Bitte mit Internet buchen.": "Device storage full – the booking could not be saved offline. Please book with internet.",
   "Gefunden": "Found",
   "Gefundene Codes": "Codes found",
   "Gefällt's dir? Jetzt kostenlos registrieren": "Like it? Sign up for free now",

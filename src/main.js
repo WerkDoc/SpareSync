@@ -584,8 +584,15 @@ function showQueue() {
     },
   });
 }
-/** Wartende Offline-Buchungen nachschicken und Bescheid geben */
-async function sendQueue(loud = false) {
+/** Wartende Offline-Buchungen nachschicken und Bescheid geben.
+ *  „online“ und „sichtbar“ feuern oft gleichzeitig → ein laufender Versand wird geteilt (kein doppelter Toast/Neuaufbau). */
+let sendQueueRun = null;
+function sendQueue(loud = false) {
+  if (sendQueueRun) return sendQueueRun;
+  sendQueueRun = sendQueueNow(loud).catch((e) => { console.error(e); if (loud) errToast(e); return null; }).finally(() => { sendQueueRun = null; });
+  return sendQueueRun;
+}
+async function sendQueueNow(loud) {
   if (db.isDemo || !db.offlineQueue().some((x) => x.status === 'wait')) return null;
   applyOfflineBadge();
   const r = await db.flushQueue();
@@ -598,13 +605,26 @@ async function sendQueue(loud = false) {
   applyOfflineBadge();
   return r;
 }
+// Sicherheitsnetz: nicht abgefangene Fehler aus async-Abläufen (Speichern, Sync …) nicht still verschlucken,
+// sondern kurz anzeigen. Abbrüche (Kamera, Animationen, View Transitions) sind normal und bleiben still.
+let lastRejectToast = 0;
+window.addEventListener('unhandledrejection', (e) => {
+  const r = e.reason;
+  if (r == null) return;
+  const name = r.name || '';
+  if (['AbortError', 'NotAllowedError', 'InvalidStateError', 'NotFoundError', 'NotReadableError', 'OverconstrainedError'].includes(name)) return;
+  if (!(r instanceof Error) && typeof r !== 'object') { console.warn('Unbehandelt:', r); return; }   // z. B. Text-Fehler der Scanner-Library
+  if (Date.now() - lastRejectToast < 4000) { console.error(r); return; }
+  lastRejectToast = Date.now();
+  errToast(r);
+});
 window.addEventListener('ss-queue', () => applyOfflineBadge());
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && navigator.onLine) sendQueue(); });
 setTimeout(() => { if (navigator.onLine) sendQueue(); }, 2500);
 window.addEventListener('ss-offline', () => applyOfflineBadge());
 window.addEventListener('offline', () => { applyOfflineBadge(); toast('Keine Internetverbindung – Offline-Modus', 'err'); });
 window.addEventListener('online', async () => {
-  const r = await sendQueue();
+  const r = await sendQueue();   // fängt Fehler selbst ab
   try { await refreshAll(); } catch {}
   applyOfflineBadge();
   if (!isOfflineNow() && !(r?.sent || r?.failed)) { toast('Wieder online', 'ok', { icon: 'refresh', sub: 'Daten aktualisiert', cls: 'di-sync' }); route(); }
@@ -923,8 +943,11 @@ function openSpotlight() {
     saveListState();
     close(); go('/list', false, 'tabF');
   };
+  let renderSeq = 0;
   const render = async () => {
+    const seq = ++renderSeq;
     const mats = await getMats();
+    if (seq !== renderSeq || closed) return;            // inzwischen weitergetippt/geschlossen → veraltetes Ergebnis verwerfen
     const q = input.value.trim();
     if (!q) {
       const recent = [...mats].sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || '')).slice(0, 5);
@@ -944,6 +967,7 @@ function openSpotlight() {
   let closed = false;
   function close() {
     if (closed) return; closed = true;
+    clearTimeout(typeTimer);
     input.blur();
     el.classList.remove('show'); el.classList.add('hide');
     document.documentElement.classList.remove('spot-open');
@@ -953,10 +977,14 @@ function openSpotlight() {
   }
   const onKey = (e) => { if (e.key === 'Escape') close(); };
   document.addEventListener('keydown', onKey);
-  input.addEventListener('input', render);
-  input.addEventListener('keydown', (e) => {
+  // Tippen: kurz warten, statt bei jedem Buchstaben die (tippfehler-tolerante) Suche neu zu rechnen
+  let typeTimer = 0;
+  input.addEventListener('input', () => { clearTimeout(typeTimer); typeTimer = setTimeout(() => { typeTimer = 0; render().catch(errToast); }, input.value ? 110 : 0); });
+  input.addEventListener('keydown', async (e) => {
     if (e.key !== 'Enter') return;
     e.preventDefault();
+    if (typeTimer) { clearTimeout(typeTimer); typeTimer = 0; try { await render(); } catch { /* Suche unten trotzdem */ } }   // Treffer auf dem neuesten Stand
+    if (closed) return;
     if (hits.length === 1) { close(); go(`/m/${hits[0].id}`); } else if (input.value.trim()) showAll();
   });
   el.querySelector('.sp-cancel').onclick = close;
@@ -966,7 +994,7 @@ function openSpotlight() {
   let sy = 0;
   el.addEventListener('touchstart', (e) => { sy = e.touches[0].clientY; }, { passive: true });
   el.addEventListener('touchend', (e) => { if (sy - e.changedTouches[0].clientY > 70 && !results.scrollTop) close(); }, { passive: true });
-  render();
+  render().catch(errToast);
 }
 
 // Oberster Eintrag in „Zuletzt bewegt“ beim letzten Anzeigen – ändert er sich (Buchung), wird er hervorgehoben
@@ -1497,9 +1525,11 @@ function setupQuickReorder(root) {
 const SORT_OPTS = (charge = 'Chargennummer') => [['number', 'Artikelnummer (aufsteigend)'], ['number-desc', 'Artikelnummer (absteigend)'], ['name', 'Name A–Z'], ['name-desc', 'Name Z–A'],
   ['stock', 'Bestand (niedrig zuerst)'], ['updated', 'Zuletzt geändert'], ...(charge ? [['charge', `${charge} (aufsteigend)`], ['charge-desc', `${charge} (absteigend)`]] : [])];
 const defaultSort = () => { try { return localStorage.getItem('ss-sort') || 'number'; } catch { return 'number'; } };
-const listState = { charge: '', fav: false, quality: '', ...JSON.parse(sessionStorage.getItem('wl-list') || `{"tab":"part","q":"","group":"","low":false,"loc":"","sort":"${defaultSort()}"}`) };
+// Gespeicherten Listen-Zustand robust lesen: kaputter/gesperrter Speicher darf den App-Start nicht verhindern
+const readListState = () => { try { return JSON.parse(sessionStorage.getItem('wl-list') || 'null') || {}; } catch { return {}; } };
+const listState = { tab: 'part', q: '', group: '', low: false, loc: '', sort: defaultSort(), charge: '', fav: false, quality: '', ...readListState() };
 const saveListState = () => {
-  sessionStorage.setItem('wl-list', JSON.stringify(listState));
+  try { sessionStorage.setItem('wl-list', JSON.stringify(listState)); } catch { /* Speicher voll/gesperrt – Zustand bleibt im Speicher */ }
   // Änderungen IN der sichtbaren Liste (Suche, Reiter …) gehören zu ihr; Änderungen von außen erzwingen Neuaufbau
   if (listKeep?.el.isConnected) listKeep.state = JSON.stringify(listState);
 };
@@ -1620,23 +1650,30 @@ function flipBefore(box) {
 function flipAfter(box, before) {
   if (!before?.size) return;
   const vh = innerHeight; let n = 0;
-  box.querySelectorAll('.mrow[data-id]').forEach((r) => {
+  for (const r of box.querySelectorAll('.mrow[data-id]')) {
+    if (n > 24) break;                                   // genug animiert – Rest nicht mehr vermessen
     const t = r.getBoundingClientRect().top;
-    if (t > vh + 100 || t < -150 || n > 24) return;
+    if (t > vh + 100 || t < -150) continue;
     const was = before.get(r.dataset.id);
     n++;
-    if (was == null) { r.animate([{ opacity: 0, transform: 'scale(.97)' }, { opacity: 1, transform: 'none' }], { duration: 260, easing: 'ease-out', delay: 60 }); return; }
+    if (was == null) { r.animate([{ opacity: 0, transform: 'scale(.97)' }, { opacity: 1, transform: 'none' }], { duration: 260, easing: 'ease-out', delay: 60 }); continue; }
     const dy = was - t;
-    if (Math.abs(dy) < 2) return;
+    if (Math.abs(dy) < 2) continue;
     r.animate([{ transform: `translateY(${dy}px)` }, { transform: 'none' }], { duration: 380, easing: 'cubic-bezier(.2, .8, .2, 1)' });
-  });
+  }
 }
 
+// Häkchen für den Auswahl-Modus gleich im HTML der Zeile (kein insertAdjacentHTML pro Zeile)
+const ROW_OPEN = /^(<a class="mrow"[^>]*>)/;
+let SEL_CHECK_HTML = '';
+const selCheck = () => (SEL_CHECK_HTML ||= `<span class="sel-check" aria-hidden="true">${icon('check', 15, 3)}</span>`);
 function patchListRow(m) {
   const row = listKeep?.el.querySelector(`.mrow[data-id="${m.id}"]`);
   if (!row) return;
-  const t = document.createElement('div'); t.innerHTML = materialRow(m);
-  row.replaceWith(t.firstElementChild);
+  const t = document.createElement('div'); t.innerHTML = materialRow(m).replace(ROW_OPEN, `$1${selCheck()}`);
+  const fresh = t.firstElementChild;
+  if (row.classList.contains('is-selected')) fresh.classList.add('is-selected');
+  row.replaceWith(fresh);
 }
 
 async function viewList(q) {
@@ -1738,19 +1775,10 @@ async function viewList(q) {
         ${sel.on ? `<button class="text-btn" data-act="sel-all">Alle auswählen</button>` : `<span class="muted small">${f.fuzzy ? `<span class="fuzzy-hint">${icon('sparkle', 13, 2.2)} Ähnliche Treffer</span> · ` : ''}${f.length} Einträge</span>`}
         <button class="text-btn strong" data-act="sel-toggle">${sel.on ? 'Fertig' : 'Auswählen'}</button>
       </div>
-      <div class="mlist ${stagger ? 'stagger' : ''}">${f.map((m, i) => materialRow(m, undefined, stagger ? i : -1)).join('')}</div>`
+      <div class="mlist ${stagger ? 'stagger' : ''}">${f.map((m, i) => materialRow(m, undefined, stagger ? i : -1).replace(ROW_OPEN, `$1${selCheck()}`)).join('')}</div>`
       : empty('search', listState.q ? `Nichts gefunden für „${esc(listState.q)}“` : 'Noch keine Einträge',
         `<a class="btn-tinted" href="#/new?kind=${listState.tab}">${icon('plus', 18)} Anlegen</a>`);
     if (flip) flipAfter(rows, flip);
-    rows.querySelectorAll('.mrow').forEach((r) => {
-      r.insertAdjacentHTML('afterbegin', `<span class="sel-check" aria-hidden="true">${icon('check', 15, 3)}</span>`);
-      r.addEventListener('click', (e) => {
-        if (!sel.on) return;
-        e.preventDefault();
-        sel.ids.has(r.dataset.id) ? sel.ids.delete(r.dataset.id) : sel.ids.add(r.dataset.id);
-        haptic(); updateSel();
-      });
-    });
     popChanged(rows);
     const ml = rows.querySelector('.mlist.stagger');
     if (ml) setTimeout(() => ml.classList.remove('stagger'), 1200);   // nur beim Einblenden, nicht bei jeder Auswahl
@@ -1764,6 +1792,15 @@ async function viewList(q) {
     };
     updateSel();
   };
+  // Auswahl-Modus: EIN Klick-Listener für alle Zeilen (statt je Zeile bei jedem Neuaufbau)
+  rows.addEventListener('click', (e) => {
+    if (!sel.on) return;
+    const r = e.target.closest('.mrow[data-id]');
+    if (!r || !rows.contains(r)) return;
+    e.preventDefault();
+    sel.ids.has(r.dataset.id) ? sel.ids.delete(r.dataset.id) : sel.ids.add(r.dataset.id);
+    haptic(); updateSel();
+  });
   // Kaskade nur beim Öffnen der Seite (nicht beim Zurückkommen an die alte Scroll-Position oder beim Tippen in der Suche)
   renderRows(pendingScrollWas === 0 && !lastNavBack);
   selBar.querySelector('[data-act=bulk-delete]').onclick = async () => {
@@ -1884,7 +1921,14 @@ async function viewList(q) {
     tapCard = null;
   });
   dim.addEventListener('click', (e) => { if (e.target.closest('.viewed-card')) e.preventDefault(); });
-  qi.oninput = () => { listState.q = qi.value; saveListState(); if (listState.tab === 'cart') { listState.tab = 'part'; viewList({}); } else renderRows(); };
+  // Suche: Zustand sofort merken, die (teure) Liste aber erst nach einer kurzen Tipp-Pause neu aufbauen
+  let qTimer = 0;
+  qi.oninput = () => {
+    listState.q = qi.value; saveListState();
+    clearTimeout(qTimer);
+    if (listState.tab === 'cart') { listState.tab = 'part'; viewList({}); return; }
+    qTimer = setTimeout(() => { if (rows.isConnected) renderRows(); }, qi.value ? 140 : 0);
+  };
   root.querySelectorAll('[data-tab]').forEach((b) => (b.onclick = () => {
     if (listState.tab === b.dataset.tab) return;
     listState.tab = b.dataset.tab; saveListState();
@@ -3083,7 +3127,7 @@ async function offerPairs(m) {
   document.body.appendChild(el);
   requestAnimationFrame(() => el.classList.add('show'));
   let timer; let touched = false;
-  const close = () => { clearTimeout(timer); el.classList.remove('show'); el.classList.add('hide'); setTimeout(() => el.remove(), 400); };
+  const close = () => { clearTimeout(timer); window.removeEventListener('hashchange', close); el.classList.remove('show'); el.classList.add('hide'); setTimeout(() => el.remove(), 400); };
   const arm = (ms) => { clearTimeout(timer); timer = setTimeout(close, ms); };
   arm(9000);
   el.querySelector('.po-x').onclick = close;
@@ -3849,6 +3893,8 @@ async function viewForm(id, q) {
   const renderPreviews = () => {
     const box = root.querySelector('#previews');
     box.innerHTML = st.images.map((b, i) => `<div class="pv"><img src="${URL.createObjectURL(b)}" alt=""><button type="button" data-pv="${i}">${icon('x', 14, 3)}</button></div>`).join('');
+    // Vorschau-URL nach dem Laden freigeben (das Bild bleibt sichtbar) – sonst bleibt jedes Foto bis zum Neuladen im Speicher
+    box.querySelectorAll('img').forEach((img) => { const free = () => URL.revokeObjectURL(img.src); img.addEventListener('load', free, { once: true }); img.addEventListener('error', free, { once: true }); });
     box.querySelectorAll('[data-pv]').forEach((b) => (b.onclick = () => { st.images.splice(+b.dataset.pv, 1); renderPreviews(); }));
   };
 
@@ -4114,7 +4160,7 @@ function setupShelf3D(root) {
   let raf = 0;
   const tick = () => {
     raf = 0;
-    if (!list.isConnected) { removeEventListener('scroll', onScroll); return; }
+    if (!list.isConnected) { removeEventListener('scroll', onScroll); removeEventListener('resize', onScroll); return; }
     const mid = innerHeight * 0.52;
     for (const c of cards) {
       const r = c.getBoundingClientRect();
@@ -4950,12 +4996,18 @@ async function viewScans() {
 // =====================================================================
 //  THEKENMODUS: Ansicht für Kunden – nur Verkaufspreis & Verfügbarkeit
 // =====================================================================
-let counterLock = null;
+let counterLock = null; let counterWatch = 0;
 async function keepAwake(root) {
   try { counterLock = await navigator.wakeLock?.request('screen'); } catch { counterLock = null; }
-  const again = () => { if (!root.isConnected) return document.removeEventListener('visibilitychange', again); if (document.visibilityState === 'visible') keepAwake(root); };
+  const again = () => {
+    if (!root.isConnected) return;
+    if (document.visibilityState === 'visible') keepAwake(root);
+    else document.addEventListener('visibilitychange', again, { once: true });   // erst beim Zurückkommen erneut anfordern
+  };
   document.addEventListener('visibilitychange', again, { once: true });
-  const watch = setInterval(() => { if (!root.isConnected) { clearInterval(watch); counterLock?.release?.().catch(() => {}); counterLock = null; } }, 1000);
+  // nur EIN Wächter – sonst käme bei jedem Zurückholen der App ein weiterer Intervall dazu
+  clearInterval(counterWatch);
+  counterWatch = setInterval(() => { if (!root.isConnected) { clearInterval(counterWatch); counterWatch = 0; document.removeEventListener('visibilitychange', again); counterLock?.release?.().catch(() => {}); counterLock = null; } }, 1000);
 }
 function counterAvail(m) {
   const t = +m.total || 0;
